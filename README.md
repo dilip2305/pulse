@@ -1,36 +1,87 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Pulse
+
+Pulse is a Next.js + InsForge app that helps creators ship LinkedIn content on
+autopilot — generate post ideas with AI, draft them, queue them, and let an
+InsForge-driven scheduler publish each one to LinkedIn at the right time.
 
 ## Getting Started
 
-First, run the development server:
-
 ```bash
-npm run dev
-# or
-yarn dev
-# or
+pnpm install
 pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Then open [http://localhost:3000](http://localhost:3000).
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Required environment variables
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+Copy `.env.example` to `.env.local` and fill in:
 
-## Learn More
+- `NEXT_PUBLIC_INSFORGE_URL` — your InsForge backend URL (`https://<app>.<region>.insforge.app`)
+- `INSFORGE_ANON_KEY` — InsForge anon key for the project
+- `NEXT_PUBLIC_APP_URL` — base URL of this app (used as the LinkedIn OAuth redirect)
+- `LINKEDIN_CLIENT_ID` / `LINKEDIN_CLIENT_SECRET` — credentials for your
+LinkedIn developer app, with both **Sign In with LinkedIn using OpenID
+Connect** and **Share on LinkedIn** products enabled. The redirect
+`${NEXT_PUBLIC_APP_URL}/api/linkedin/callback` must be registered.
 
-To learn more about Next.js, take a look at the following resources:
+## Database migrations
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+Schema is checked into `[migrations/](migrations)` and applied with the
+InsForge CLI:
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+```bash
+npx @insforge/cli db migrations up --all
+```
 
-## Deploy on Vercel
+## Scheduler — InsForge edge function + cron
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+The `/app/schedule` page lets users compose drafts, queue them, and configure
+when to publish. Actual publishing happens in a dedicated InsForge edge
+function (`[insforge/functions/scheduler-tick/index.ts](insforge/functions/scheduler-tick/index.ts)`)
+called by a 1-minute InsForge schedule.
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+### One-time setup
+
+1. **Store secrets** so the function can read them via `Deno.env.get` and
+  the schedule can reference them with `${{secrets.NAME}}`:
+2. **Deploy the function**:
+  ```bash
+   npx @insforge/cli functions deploy scheduler-tick
+  ```
+3. **Create the schedule** that fires every minute and authenticates with the
+  shared secret:
+4. **Verify**:
+  ```bash
+   npx @insforge/cli functions list
+   npx @insforge/cli schedules list
+   npx @insforge/cli schedules logs <id>
+  ```
+
+### How it works
+
+On every tick the function:
+
+1. Authenticates the inbound request against `SCHEDULER_SECRET`.
+2. Reads up to 25 due rows from `scheduled_posts` (`status='queued'` AND
+  `scheduled_at <= now()`).
+3. Optimistically claims each row by transitioning it to `'publishing'`
+  (rows that don't update were claimed by an overlapping tick).
+4. Loads the matching `linkedin_connections` row, refreshes the LinkedIn
+  access token if it's within 60s of expiring, and POSTs the post body to
+   `https://api.linkedin.com/rest/posts` (`Linkedin-Version: 202604`).
+5. On success, marks the row `'published'` with the returned `post_urn`.
+  On `401`, marks it `'failed'` with a "reconnect LinkedIn" message. On
+   transient failure, pushes `scheduled_at` forward 5 minutes and resets to
+   `'queued'`, capped at 3 attempts.
+
+## Project layout
+
+- `[app/](app)` — Next.js App Router pages and components.
+  - `[app/app/schedule/](app/app/schedule)` — the scheduling UI.
+  - `[app/app/content/](app/app/content)` — AI-driven content suggestions.
+- `[lib/](lib)` — server-only data helpers and shared types.
+- `[migrations/](migrations)` — InsForge SQL migrations.
+- `[insforge/functions/scheduler-tick/](insforge/functions/scheduler-tick)` — Deno edge function.
+- `[proxy.ts](proxy.ts)` — Next.js proxy that auto-refreshes InsForge sessions.
+
